@@ -16,6 +16,7 @@ These tests pin the delivery baseline:
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Dict
 
 import pytest
@@ -111,22 +112,28 @@ def test_chatgpt_in_place_rewrite_emits_nothing():
     # sliced at the longest common prefix and emitted "A' B" again, so the UI
     # showed the command twice.
     assert _delta(parser, "A' B") == ""
-    # The consumer cannot retract, so the baseline stays at what it holds.
-    assert parser._delivered_content == "A B"
+    # The consumer cannot retract; the baseline resynchronises to the
+    # rewritten render so later growth can stream again (next test).
+    assert parser._delivered_content == "A' B"
 
 
-def test_chatgpt_rewrite_then_append_stays_silent():
-    """After a rewrite the baseline is stale; further growth is not appended.
+def test_chatgpt_rewrite_resyncs_baseline_and_resumes_appending():
+    """After a rewrite the baseline resyncs; later growth streams again.
 
-    This is the deliberate trade-off: emitting ``more`` would splice text onto
-    a baseline the consumer no longer matches, producing the duplication this
-    fix removes. Silence keeps the stream consistent.
+    The previous policy kept the stale baseline and stayed silent forever, so
+    one mid-stream rewrite (e.g. ChatGPT re-entering a thinking phase) dropped
+    every subsequent character and the reply arrived truncated.
+
+    Resynchronising (instead of splicing at the longest common prefix) is what
+    keeps this duplication-free: the rewritten span is never re-sent, only text
+    the consumer has not seen is appended after the resync point. Consumers
+    with a wrap-up DOM reconciliation recover the rewritten span there.
     """
     parser = ChatGPTParser()
     _delta(parser, "A B")
     assert _delta(parser, "A' B") == ""
-    assert _delta(parser, "A' B more") == ""
-    assert parser._delivered_content == "A B"
+    assert _delta(parser, "A' B more") == " more"
+    assert parser._delivered_content == "A' B more"
 
 
 def test_chatgpt_append_after_identical_rewrite_still_works():
@@ -141,7 +148,9 @@ def test_chatgpt_shorter_snapshot_emits_nothing():
     parser = ChatGPTParser()
     _delta(parser, "long delivered text")
     assert _delta(parser, "short") == ""
-    assert parser._delivered_content == "long delivered text"
+    # The shrink is a rewrite: the baseline resyncs so growth resumes from
+    # the new (shorter) render instead of silencing the rest of the stream.
+    assert parser._delivered_content == "short"
 
 
 def test_chatgpt_reset_clears_delivered_baseline():
@@ -254,3 +263,78 @@ def test_qwen_rewritten_snapshot_does_not_duplicate_accumulated_reasoning():
     assert first["reasoning_content"] + second["reasoning_content"] == "第一步思考\n\n第二步思考"
     assert second["content"] == "你好，世界！"
     assert second["done"] is True
+
+
+# --------------------------------------------------------------------------- #
+# Rewrite recovery: resync + idempotent replay. Regression for re-thinking
+# phases that rewrote parts in place and silenced the rest of the stream.
+# --------------------------------------------------------------------------- #
+
+
+def test_chatgpt_rewrite_gap_is_counted():
+    parser = ChatGPTParser()
+    _delta(parser, "A B")
+    _delta(parser, "A' B")
+    _delta(parser, "A'' B")
+    assert parser._rewrite_gap == 2
+
+
+def _sse(*ops: Dict[str, Any]) -> str:
+    frames = []
+    for op in ops:
+        frames.append(
+            "event: delta\ndata: "
+            + json.dumps({"o": "patch", "v": [op]}, ensure_ascii=False)
+            + "\n\n"
+        )
+    return "".join(frames)
+
+
+def test_chatgpt_op_level_replace_resumes_growth():
+    """A patch ``replace`` mid-stream must not silence later ``append``s."""
+    parser = ChatGPTParser()
+    body1 = _sse({"p": "/message/content/parts/0", "o": "append", "v": "A B"})
+    r1 = parser.parse_chunk(body1)
+    assert r1["content"] == "A B"
+
+    body2 = body1 + _sse(
+        {"p": "/message/content/parts/0", "o": "replace", "v": "A' B"}
+    )
+    r2 = parser.parse_chunk(body2)
+    assert r2["content"] == ""  # the rewrite is not re-sent
+    assert parser._rewrite_gap == 1
+
+    body3 = body2 + _sse(
+        {"p": "/message/content/parts/0", "o": "append", "v": " more"}
+    )
+    r3 = parser.parse_chunk(body3)
+    assert r3["content"] == " more"
+
+
+def test_chatgpt_divergent_snapshot_replay_does_not_double_appends():
+    """A rewritten body must rebuild parts instead of double-applying appends.
+
+    The helper feeds the whole snapshot through the event stream again on
+    divergence; replaying ``append`` patches on stale state would grow each
+    part twice ("Say hiSay hello world!").
+    """
+    parser = ChatGPTParser()
+    body1 = _sse({"p": "/message/content/parts/0", "o": "append", "v": "Say hi"})
+    parser.parse_chunk(body1)
+    assert parser._render_visible_text() == "Say hi"
+
+    body2 = (
+        _sse({"p": "/message/content/parts/0", "o": "append", "v": "Say hello"})
+        + _sse({"p": "/message/content/parts/0", "o": "append", "v": " world!"})
+    )
+    r2 = parser.parse_chunk(body2)
+    assert parser._message_parts[0] == "Say hello world!"
+    assert r2["content"] == ""  # the rewritten span is not spliced in
+    assert parser._rewrite_gap == 1
+
+    body3 = body2 + _sse(
+        {"p": "/message/content/parts/0", "o": "append", "v": " More"}
+    )
+    r3 = parser.parse_chunk(body3)
+    assert r3["content"] == " More"
+    assert parser._accumulated_content == "Say hi More"

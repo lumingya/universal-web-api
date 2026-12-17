@@ -33,6 +33,8 @@ class ChatGPTParser(ResponseParser):
         # increment must be measured against what was delivered, not
         # against the previous snapshot -- snapshots get rewritten in place.
         self._delivered_content = ""
+        # 流内改写次数（基线重同步计数，供日志与收尾观测）。
+        self._rewrite_gap = 0
         self._message_parts: Dict[int, str] = {}
         self._message_parts_joined = ""
         self._message_parts_dirty = False
@@ -81,6 +83,10 @@ class ChatGPTParser(ResponseParser):
             
             # 只处理新增部分；非前缀新快照会在 helper 内重置解析状态。
             new_data = self._prepare_incremental_raw_response(raw_response)
+            if getattr(self, "_snapshot_diverged", False):
+                # 全量快照重放前重建 parts 状态，防止 append 操作被二次应用。
+                self._snapshot_diverged = False
+                self._reset_parts_for_replay()
             if not new_data:
                 return result
 
@@ -471,6 +477,19 @@ class ChatGPTParser(ResponseParser):
             self._message_parts_joined = ""
             self._message_parts_dirty = False
 
+    def _reset_parts_for_replay(self) -> None:
+        """全量快照重放前重建 parts/引用状态，防止 append 操作被二次应用。
+
+        快照分叉时基类把整份快照重新喂进事件流；事件里的 append 型补丁若在
+        已有状态上重放，part 文本会翻倍。清空后从头重建是幂等的；已交付基线
+        （``_delivered_content`` / ``_accumulated_content``）不动，重建不会重发。
+        """
+        self._clear_message_parts()
+        self._last_part_append = {}
+        self._content_references = []
+        self._content_references_sorted = []
+        self._mark_content_references_dirty()
+
     def _mark_message_parts_dirty(self) -> None:
         self._message_parts_dirty = True
 
@@ -664,9 +683,11 @@ class ChatGPTParser(ResponseParser):
         again).
 
         Emit only when ``current`` extends what the consumer already holds. A
-        rewrite that cannot be expressed as an append is skipped: the consumer
-        cannot retract, and staying silent keeps the delivered text consistent
-        instead of duplicating it.
+        rewrite that cannot be expressed as an append is not re-sent: the
+        consumer cannot retract. The baseline is then resynchronised to the
+        rewritten render so later growth keeps streaming (the rewritten middle
+        is lost from the live stream but never duplicated); consumers with a
+        wrap-up DOM reconciliation recover the rewritten span there.
         """
         if not current or current == self._delivered_content:
             return ""
@@ -677,6 +698,17 @@ class ChatGPTParser(ResponseParser):
             delta = current[len(self._delivered_content):]
             self._delivered_content = current
             return delta
+        # 流内改写（如「再度思考」触发 parts 就地替换）无法表达为追加。这里不再
+        # 永久静默：把基线重同步到当前渲染，只牺牲改写中段，其后的新成长照常
+        # 直播。重同步（而不是按最长公共前缀切片补发）保证已交付文本不会重发。
+        self._rewrite_gap = getattr(self, "_rewrite_gap", 0) + 1
+        logger.warning(
+            "[ChatGPTParser] 流内改写：基线重同步 (delivered=%d -> rendered=%d, gap#%d)",
+            len(self._delivered_content or ""),
+            len(current or ""),
+            self._rewrite_gap,
+        )
+        self._delivered_content = current
         return ""
     
     def reset(self):

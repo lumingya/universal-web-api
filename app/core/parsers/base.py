@@ -75,6 +75,7 @@ class ResponseParser(ABC):
         if not isinstance(raw_response, str):
             raw_response = str(raw_response)
 
+        self._snapshot_diverged = False
         previous = getattr(self, "_last_raw_response", "")
         try:
             previous_len = int(getattr(self, "_last_raw_length", 0) or 0)
@@ -91,6 +92,9 @@ class ResponseParser(ABC):
                 # extension. Do NOT reset: that would re-emit everything
                 # already delivered. Feed the current snapshot as the full
                 # body and let the parser decide what is genuinely new.
+                # Flag it so op-replay parsers (ChatGPT) can rebuild their
+                # patch state instead of double-applying appends.
+                self._snapshot_diverged = True
                 new_data = raw_response
         else:
             new_data = raw_response
