@@ -158,6 +158,31 @@ def test_preexisting_generation_is_waited_out_before_send():
     assert executor._wait_for_send_idle_before_action("button.send") is True
 
 
+def test_send_state_probe_does_not_match_stop_text_in_unrelated_aria_labels():
+    executor = WorkflowExecutorSendMixin.__new__(WorkflowExecutorSendMixin)
+    captured = {}
+
+    class _ProbeTab:
+        @staticmethod
+        def run_js(script):
+            captured["script"] = script
+            return {}
+
+    executor.tab = _ProbeTab()
+    executor._selectors = {
+        "stop_btn": 'ms-run-button button[type="button"]',
+        "generating_indicator": 'ms-run-button button[type="button"], ms-run-button span.spin',
+    }
+
+    executor._probe_send_post_click_state("button.send")
+
+    script = captured["script"]
+    assert 'button[aria-label*="Stop"]' not in script
+    assert 'button[aria-label*="stop"]' not in script
+    assert 'button[aria-label*="停止"]' not in script
+    assert 'button[aria-label="Stop generating" i]' in script
+
+
 def test_stealth_send_does_not_confirm_when_click_was_skipped():
     executor = WorkflowExecutorSendMixin.__new__(WorkflowExecutorSendMixin)
     executor._context = {"images": []}
