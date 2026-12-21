@@ -809,12 +809,20 @@ class WorkflowExecutorSendMixin:
                 const sendSelector = {selector_json};
                 const configuredGeneratingSelector = {generating_selector_json};
                 const configuredStopSelector = {stop_btn_selector_json};
+                // Match stop-control labels exactly; conversation action labels may quote "STOP".
                 const indicators = [
                     configuredGeneratingSelector,
                     configuredStopSelector,
-                    'button[aria-label*="Stop"]',
-                    'button[aria-label*="stop"]',
-                    'button[aria-label*="停止"]',
+                    'button[aria-label="Stop" i]',
+                    'button[aria-label="Stop generating" i]',
+                    'button[aria-label="Stop generating response" i]',
+                    'button[aria-label="Stop response" i]',
+                    'button[aria-label="Stop generation" i]',
+                    'button[aria-label="停止"]',
+                    'button[aria-label="停止生成"]',
+                    'button[aria-label="停止回复"]',
+                    'button[aria-label="取消生成"]',
+                    'button[aria-label="中止生成"]',
                     '[data-state="streaming"]',
                     '.stop-generating'
                 ].filter(Boolean);
