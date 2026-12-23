@@ -19,11 +19,11 @@ from .base import ResponseParser
 class ChatGPTParser(ResponseParser):
     """
     ChatGPT API 响应解析器
-    
+
     URL 特征: /backend-api/f/conversation
     响应格式: SSE (text/event-stream) with v1 delta encoding
     """
-    
+
     def __init__(self):
         self._accumulated_content = ""
         self._last_raw_length = 0
@@ -33,6 +33,12 @@ class ChatGPTParser(ResponseParser):
         # increment must be measured against what was delivered, not
         # against the previous snapshot -- snapshots get rewritten in place.
         self._delivered_content = ""
+        # Previously committed assistant messages in a multi-message turn (e.g.
+        # before/after internal tool calls); used for cross-message deduplication.
+        self._committed_delivered = ""
+        self._pending_flushed_delta = ""
+        self._active_message_id = ""
+        self._ignore_active_message = False
         # 流内改写次数（基线重同步计数，供日志与收尾观测）。
         self._rewrite_gap = 0
         self._message_parts: Dict[int, str] = {}
@@ -61,7 +67,7 @@ class ChatGPTParser(ResponseParser):
             rf"{re.escape(self._ref_start)}[^{re.escape(self._ref_end)}]*$",
             re.DOTALL,
         )
-    
+
     def parse_chunk(self, raw_response: str) -> Dict[str, Any]:
         """
         解析SSE响应流（返回增量）
@@ -72,15 +78,15 @@ class ChatGPTParser(ResponseParser):
             "done": False,
             "error": None
         }
-        
+
         try:
             # 确保是字符串
             if isinstance(raw_response, bytes):
                 raw_response = raw_response.decode('utf-8', errors='ignore')
-            
+
             if not isinstance(raw_response, str):
                 raw_response = str(raw_response)
-            
+
             # 只处理新增部分；非前缀新快照会在 helper 内重置解析状态。
             new_data = self._prepare_incremental_raw_response(raw_response)
             if getattr(self, "_snapshot_diverged", False):
@@ -92,21 +98,21 @@ class ChatGPTParser(ResponseParser):
 
             # 解析新增的SSE事件
             delta_content, done = self._parse_sse_chunk(new_data)
-            
+
             if delta_content:
                 result["content"] = delta_content
                 self._accumulated_content += delta_content
-            
+
             # 检测结束标志
             if done:
                 result["done"] = True
-            
+
         except Exception as e:
             logger.debug(f"[ChatGPTParser] 解析异常: {e}")
             result["error"] = str(e)
-        
+
         return result
-    
+
     def _parse_sse_chunk(self, chunk: str) -> tuple[str, bool]:
         """解析SSE数据块，提取文本增量"""
         chunk = self._extract_complete_sse_chunk(chunk)
@@ -129,7 +135,11 @@ class ChatGPTParser(ResponseParser):
 
         current_content = self._render_visible_text()
         self._rendered_content = current_content
-        return self._compute_delta(previous_content, current_content), done
+        flushed = getattr(self, "_pending_flushed_delta", "")
+        if flushed:
+            self._pending_flushed_delta = ""
+        delta = self._compute_delta(previous_content, current_content)
+        return f"{flushed}{delta}", done
 
     def _extract_complete_sse_chunk(self, chunk: str) -> str:
         """Buffer partial SSE frames until a blank line terminates the event."""
@@ -226,7 +236,7 @@ class ChatGPTParser(ResponseParser):
                 continue
 
             yield current_event, payload
-    
+
     def _consume_event(self, event_name: Optional[str], data: Dict[str, Any]) -> None:
         self._update_media_generation_state(event_name, data)
         if event_name != "delta":
@@ -241,12 +251,23 @@ class ChatGPTParser(ResponseParser):
             operations = [data]
 
         if operations:
+            if getattr(self, "_ignore_active_message", False):
+                return
             for operation in operations:
                 self._apply_operation(operation)
             return
 
+        # Top-level parts snapshot payload (v is a list of strings, not an op list).
+        if isinstance(data.get("v"), list) and data.get("p") and data.get("o"):
+            if getattr(self, "_ignore_active_message", False):
+                return
+            self._apply_operation(data)
+            return
+
         value = data.get("v")
         if isinstance(value, str) and self._active_part_index is not None:
+            if getattr(self, "_ignore_active_message", False):
+                return
             self._append_message_part(self._active_part_index, value)
             return
 
@@ -273,6 +294,43 @@ class ChatGPTParser(ResponseParser):
 
         if str(content.get("content_type") or "").strip().lower() != "text":
             return
+
+        # Internal tool-call messages (e.g. recipient="web.run") are not
+        # user-visible replies; ignore them and their subsequent deltas so they
+        # do not overwrite the active visible message state.
+        recipient = str(message.get("recipient") or "").strip().lower()
+        if recipient and recipient != "all":
+            self._ignore_active_message = True
+            return
+        self._ignore_active_message = False
+
+        # When switching to a new visible message.id (common after a tool-call
+        # message mid-turn), flush any undelivered tail of the previous message,
+        # commit it to _committed_delivered, and reset per-message state so the
+        # new message grows from its own baseline rather than colliding with
+        # the previous message's delivered text.
+        msg_id = str(message.get("id") or "").strip()
+        prev_msg_id = getattr(self, "_active_message_id", "")
+        if msg_id and prev_msg_id and msg_id != prev_msg_id:
+            if self._message_parts:
+                prev_rendered = self._render_visible_text()
+                prev_delivered = self._delivered_content or ""
+                if prev_rendered and prev_rendered.startswith(prev_delivered):
+                    tail = prev_rendered[len(prev_delivered):]
+                    if tail:
+                        self._pending_flushed_delta = getattr(self, "_pending_flushed_delta", "") + tail
+                    self._delivered_content = prev_rendered
+            if self._delivered_content:
+                self._committed_delivered = getattr(self, "_committed_delivered", "") + self._delivered_content
+            self._delivered_content = ""
+            self._rendered_content = ""
+            self._content_references = []
+            self._content_references_sorted = []
+            self._mark_content_references_dirty()
+            self._clear_message_parts()
+            self._last_part_append = {}
+        if msg_id:
+            self._active_message_id = msg_id
 
         parts = content.get("parts")
         if isinstance(parts, list):
@@ -445,6 +503,8 @@ class ChatGPTParser(ResponseParser):
             for index, part in enumerate(parts)
             if isinstance(part, str)
         }
+        # Wholesale parts replacement invalidates per-part append dedupe state.
+        self._last_part_append = {}
         self._mark_message_parts_dirty()
 
     def _set_message_part(self, index: int, value: str) -> None:
@@ -530,10 +590,26 @@ class ChatGPTParser(ResponseParser):
             matched_text = str(ref.get("matched_text") or "")
             if not matched_text or matched_text not in rendered:
                 continue
-            rendered = rendered.replace(
-                matched_text,
-                self._build_reference_replacement(ref),
+            ref_type = str(ref.get("type") or "").strip().lower()
+            has_private_markup = (
+                self._ref_start in matched_text
+                or self._ref_sep in matched_text
+                or self._ref_end in matched_text
             )
+            # ChatGPT (DIL) wraps fenced code blocks in content_references as
+            # type="client_defined_widget" (category="code_block", alt=None,
+            # safe_urls=[]). Replacing matched_text with "" wipes out the
+            # entire code block from the streamed output.
+            if ref_type == "client_defined_widget" and not has_private_markup:
+                continue
+            # sources_footnote entries can carry matched_text=" " and alt="";
+            # running str.replace(" ", "") would strip every space in the reply.
+            if not matched_text.strip() and not has_private_markup:
+                continue
+            replacement = self._build_reference_replacement(ref)
+            if not replacement and ref_type != "hidden" and not has_private_markup:
+                continue
+            rendered = rendered.replace(matched_text, replacement)
 
         rendered = self._inline_ref_pattern.sub(
             lambda match: self._decode_inline_reference(match.group(1), match.group(2)),
@@ -692,12 +768,25 @@ class ChatGPTParser(ResponseParser):
         if not current or current == self._delivered_content:
             return ""
         if not self._delivered_content:
+            committed = getattr(self, "_committed_delivered", "")
+            # Suppress a new message that merely replays a previously delivered
+            # segment (length threshold avoids filtering short headings).
+            if committed and len(current) >= 24 and current in committed:
+                return ""
             self._delivered_content = current
+            if committed and not committed.endswith("\n") and not current.startswith("\n"):
+                return f"\n\n{current}"
             return current
         if current.startswith(self._delivered_content):
             delta = current[len(self._delivered_content):]
             self._delivered_content = current
             return delta
+        # Continuation messages whose snapshot equals a pure suffix of already
+        # delivered content must not collapse the baseline back onto that
+        # suffix, or subsequent appends would replay already-delivered tails.
+        delivered_len = len(self._delivered_content or "")
+        if len(current) < delivered_len and current in self._delivered_content:
+            return ""
         # 流内改写（如「再度思考」触发 parts 就地替换）无法表达为追加。这里不再
         # 永久静默：把基线重同步到当前渲染，只牺牲改写中段，其后的新成长照常
         # 直播。重同步（而不是按最长公共前缀切片补发）保证已交付文本不会重发。
@@ -710,7 +799,7 @@ class ChatGPTParser(ResponseParser):
         )
         self._delivered_content = current
         return ""
-    
+
     def reset(self):
         """重置状态"""
         self._accumulated_content = ""
@@ -718,6 +807,11 @@ class ChatGPTParser(ResponseParser):
         self._last_raw_response = ""
         self._rendered_content = ""
         self._delivered_content = ""
+        self._committed_delivered = ""
+        self._pending_flushed_delta = ""
+        self._rewrite_gap = 0
+        self._active_message_id = ""
+        self._ignore_active_message = False
         self._message_parts = {}
         self._message_parts_joined = ""
         self._message_parts_dirty = False
@@ -735,19 +829,19 @@ class ChatGPTParser(ResponseParser):
         parse_result: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         return dict(self._media_generation_state or {})
-    
+
     @classmethod
     def get_id(cls) -> str:
         return "chatgpt"
-    
+
     @classmethod
     def get_name(cls) -> str:
         return "ChatGPT API"
-    
+
     @classmethod
     def get_description(cls) -> str:
         return "解析 ChatGPT 的 API 响应（SSE流式，v1 delta编码）"
-    
+
     @classmethod
     def get_supported_patterns(cls) -> List[str]:
         return ["**/backend-api/f/conversation**"]
