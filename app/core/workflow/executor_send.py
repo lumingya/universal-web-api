@@ -212,9 +212,9 @@ class WorkflowExecutorSendMixin:
                 recent_file_upload and not confirmed_file_upload
             )
             require_send_enabled = True
-            if recent_image_upload:
-                # Arena 等站点在图片预览已就绪后仍可能短暂维持 disabled，
-                # 这里放宽 gate，后续交给发送确认阶段判定是否真正发出。
+            if recent_image_upload or (recent_file_upload and confirmed_file_upload):
+                # Arena 等站点在图片预览已就绪后仍可能短暂维持 disabled；
+                # 文件已强确认上传时也只关注 pending/busy，不要求定位到特定发送按钮。
                 require_send_enabled = False
             if reuse_existing_tracking:
                 logger.debug(
@@ -226,15 +226,29 @@ class WorkflowExecutorSendMixin:
                     "[SEND] Recent file-paste upload was strongly confirmed; "
                     "send gate will only wait for pending/busy signals"
                 )
+            if recent_file_upload and confirmed_file_upload and not recent_image_upload:
+                try:
+                    snap = self._attachment_monitor.snapshot() or {}
+                except Exception:
+                    snap = {}
+                if (
+                    not int(snap.get("pendingCount", 0) or 0)
+                    and not bool(snap.get("pendingText"))
+                    and not bool(snap.get("sendBusy"))
+                ):
+                    logger.debug("[SEND] 文件上传已强确认且输入区空闲，跳过附件发送门禁等待")
+                    return
             result = self._attachment_monitor.wait_until_ready(
                 require_observed=require_attachment_confirmation,
                 require_send_enabled=require_send_enabled,
                 accept_existing=not require_attachment_confirmation,
                 start_new_tracking=not reuse_existing_tracking,
-                max_wait=max_wait,
+                max_wait=min(float(max_wait or 20.0), 5.0),
                 poll_interval=check_interval,
                 stable_window=stable_window,
                 require_attachment_present=require_attachment_confirmation,
+                idle_timeout=3.0,
+                hard_max_wait=min(float(max_wait or 20.0), 6.0),
                 label="send-gate",
             )
             if result.get("success"):
@@ -1472,6 +1486,10 @@ class WorkflowExecutorSendMixin:
                         f"[SEND] 附件发送网络探测失败: {e}",
                         interval_sec=5.0,
                     )
+            if attachment_trust_network_activity and network_probe.get("matched"):
+                logger.info("发送成功（附件场景，已捕获目标网络流事件）")
+                return
+
             post_click_state = self._probe_send_post_click_state(selector)
             attachment_state_after_send = self._probe_attachment_readiness(selector)
             probe_info = self._probe_attachment_state_probe(attachment_state_after_send, "after_send")
@@ -1501,7 +1519,7 @@ class WorkflowExecutorSendMixin:
             if self._observe_send_without_retry(
                 selector,
                 before_len,
-                max_wait=attachment_observe_window,
+                max_wait=min(attachment_observe_window, 4.0),
                 trust_network_activity=attachment_trust_network_activity,
                 trust_generating_indicator=attachment_trust_generating_indicator,
                 trust_send_disabled_with_input_shrink=attachment_trust_send_disabled_with_input_shrink,

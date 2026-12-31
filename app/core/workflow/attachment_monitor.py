@@ -260,13 +260,48 @@ _ATTACHMENT_MONITOR_BOOTSTRAP_JS = r"""
   }
 
   function findSendButton(root, opts) {
-    const sendSelector = String((opts && opts.sendSelector) || "").trim();
-    const direct = safeQuery(sendSelector);
-    if (direct) return direct;
+    const isShown = (el) => {
+      if (!el) return false;
+      try {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+        return true;
+      } catch (error) {
+        return false;
+      }
+    };
+
+    const rawSelectors = Array.isArray(opts && opts.sendSelectors) ? opts.sendSelectors.slice() : [];
+    const singleSelector = String((opts && opts.sendSelector) || "").trim();
+    if (singleSelector && !rawSelectors.includes(singleSelector)) {
+      rawSelectors.push(singleSelector);
+    }
+
+    // Try every configured selector group: prefer a visible & enabled button, then a visible one,
+    // then any non-empty match. Never stop at the first selector group alone (a hidden plate's group
+    // may come first in comma-separated selectors).
+    let firstVisible = null;
+    let firstMatch = null;
+    for (const sel of rawSelectors) {
+      try {
+        const nodes = Array.from(document.querySelectorAll(String(sel || "").trim()));
+        for (const n of nodes) {
+          if (!firstMatch) firstMatch = n;
+          const isEnabled = !n.disabled && n.getAttribute("aria-disabled") !== "true";
+          if (isShown(n) && isEnabled) return n;
+          if (isShown(n) && !firstVisible) firstVisible = n;
+        }
+      } catch (error) {}
+    }
+    if (firstVisible) return firstVisible;
+    if (firstMatch) return firstMatch;
 
     const fallbackSelectors = [
       "button[type='submit']",
       "button[aria-label*='send' i]",
+      "button[aria-label*='发送']",
       "button[data-testid*='send' i]",
       "button[class*='send' i]",
     ];
@@ -726,6 +761,21 @@ class AttachmentMonitor:
             return ""
         return value
 
+    @staticmethod
+    def _to_query_selectors(selector: Any) -> list:
+        value = str(selector or "").strip()
+        if not value:
+            return []
+        groups = ElementFinder._split_css_selector_groups(value)
+        if not groups:
+            groups = [value]
+        result = []
+        for group in groups:
+            css_group = AttachmentMonitor._to_query_selector(group)
+            if css_group and css_group not in result:
+                result.append(css_group)
+        return result
+
     def _config_list(self, key: str):
         raw_value = self._config.get(key) if isinstance(self._config, dict) else None
         if not isinstance(raw_value, list):
@@ -789,6 +839,7 @@ class AttachmentMonitor:
         return {
             "inputSelector": self._selector_value("input_box"),
             "sendSelector": self._to_query_selector(self._selector_value("send_btn")),
+            "sendSelectors": self._to_query_selectors(self._selector_value("send_btn")),
             "expectedNames": names,
             "rootSelectors": self._config_list("root_selectors"),
             "useDefaultAttachmentSelectors": self._config_flag("use_default_attachment_selectors", True),
