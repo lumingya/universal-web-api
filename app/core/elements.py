@@ -376,8 +376,15 @@ class ElementFinder:
                 break
             time.sleep(0.05)
 
+        # Cap total fallback probing time: 8 generic selectors each doing a slow DrissionPage
+        # lookup previously added 10+ seconds before the caller's Enter-key fallback could run.
+        fb_deadline = time.perf_counter() + 1.2
         for fb_selector in self.FALLBACK_SELECTORS.get("send_btn", []):
-            ele = self._find_with_syntax(fb_selector, BrowserConstants.FALLBACK_ELEMENT_TIMEOUT)
+            fb_rem = fb_deadline - time.perf_counter()
+            if fb_rem <= 0.05:
+                break
+            fb_timeout = min(BrowserConstants.FALLBACK_ELEMENT_TIMEOUT, max(0.1, fb_rem))
+            ele = self._find_with_syntax(fb_selector, fb_timeout)
             if not ele or not self._is_visible_enabled(ele):
                 continue
             if not self._looks_like_stop_button(ele):
