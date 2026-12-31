@@ -2582,6 +2582,15 @@ class StreamMonitor:
                         f"(elapsed={elapsed_since_phase_start:.1f}s)"
                     )
                     break
+                if not still_generating and no_visible_progress and not image_mode_enabled:
+                    no_output_timeout = self._no_output_dom_exit_timeout()
+                    if elapsed_since_phase_start >= no_output_timeout:
+                        logger.warning(
+                            "[Exit] DOM 监听期间始终无内容变化且页面未在生成，主动结束收尾 "
+                            f"(elapsed={elapsed_since_phase_start:.1f}s, limit={no_output_timeout:.1f}s, "
+                            f"fallback={bool(self._network_fallback_reason)})"
+                        )
+                        break
                 if not suppress_fast_exit and not still_generating and not has_output:
                     # 🆕 如果有图片但没文本，也认为是有效回复
                     if ctx.images_detected or current_text_len > ctx.active_turn_baseline_len + 5:
@@ -2610,6 +2619,26 @@ class StreamMonitor:
 
         if not self._should_stop() and not self._stream_recovery_exhausted:
             yield from self._final_settle_and_output(selector, ctx, completion_id=completion_id)
+
+    def _no_output_dom_exit_timeout(self) -> float:
+        """DOM 监听在「页面毫无内容变化且未在生成」时的最长容忍秒数。
+
+        网络漏包/未提交回退到 DOM 时给较短窗口（默认 12s），配合前面 10s 网络首包检测，
+        确保在客户端常见的 30s 首内容超时之前主动收尾，不再空挂到 180s stuck_timeout。
+        """
+        raw = None
+        try:
+            raw = self._image_config.get("dom_no_output_timeout_seconds")
+        except Exception:
+            raw = None
+        if raw is not None:
+            try:
+                val = float(raw)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        return 12.0 if str(getattr(self, "_network_fallback_reason", "") or "").strip() else 30.0
 
     @staticmethod
     def _resolve_final_effective_start(ctx: StreamContext, final_text: str) -> int:
