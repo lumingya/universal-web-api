@@ -886,10 +886,22 @@ class WorkflowExecutor(
                     self._wait_for_attachments_ready_before_send(
                         self._selectors.get("send_btn", "")
                     )
+                    # CDP 全局按键发往「当前焦点元素」：附件/图片上传后焦点可能仍留在菜单或芯片上，
+                    # 必须先聚焦回输入框并确认发送按钮可用，否则 Enter 会被吞、消息根本没提交。
+                    self._focus_input_for_submit()
+                    self._wait_for_send_button_ready_before_submit(max_wait=3.0)
+                    before_input_len = self._read_submit_input_len()
+                    try:
+                        before_submit_url = str(getattr(self.tab, "url", "") or "")
+                    except Exception:
+                        before_submit_url = ""
                     if self._network_monitor is not None:
                         self._prepare_page_fetch_capture()
                         self._network_monitor.pre_start()
                         self._network_monitor.mark_send_attempt()
+                    self._execute_keypress_combo(key)
+                    self._confirm_submit_or_click_fallback(before_input_len, before_submit_url)
+                    return
                 self._execute_keypress_combo(key)
 
             elif action == "JS_EXEC":
@@ -1339,6 +1351,129 @@ class WorkflowExecutor(
                 self._capture_dom_send_baseline("keypress")
 
         self._smart_delay(0.1, 0.2)
+
+    SUBMIT_CONFIRM_WINDOW_SECONDS = 2.0
+    SUBMIT_FALLBACK_CONFIRM_WINDOW_SECONDS = 1.5
+
+    def _read_submit_input_len(self) -> int:
+        try:
+            return int(self._safe_get_input_len_by_key("input_box") or 0)
+        except Exception:
+            return 0
+
+    def _focus_input_for_submit(self) -> None:
+        """提交前把键盘焦点显式拉回 input_box（附件菜单/图片上传后焦点常不在输入框）。"""
+        selector = str((getattr(self, "_selectors", None) or {}).get("input_box") or "").strip()
+        if not selector:
+            return
+        try:
+            ele = self.finder.find_with_fallback(selector, "input_box", timeout=0.6)
+            if ele is not None:
+                self._text_handler.ensure_input_focus(ele, log_failure=False)
+        except Exception as exc:
+            logger.debug(f"[SEND_FOCUS] 提交前聚焦输入框失败（忽略）: {exc}")
+
+    def _is_send_button_disabled_for_submit(self) -> Optional[bool]:
+        try:
+            state = self._probe_send_post_click_state(
+                str((getattr(self, "_selectors", None) or {}).get("send_btn") or "")
+            )
+            if isinstance(state, dict) and "sendDisabled" in state:
+                return bool(state.get("sendDisabled"))
+        except Exception:
+            pass
+        return None
+
+    def _wait_for_send_button_ready_before_submit(self, max_wait: float = 3.0) -> None:
+        """图片/附件刚上传完时按钮可能短暂 disabled，短等其恢复可用再按提交键。"""
+        deadline = time.time() + max(0.0, float(max_wait or 0.0))
+        while True:
+            disabled = self._is_send_button_disabled_for_submit()
+            if disabled is not True:
+                return
+            if time.time() >= deadline:
+                logger.warning(
+                    "[SEND_READY] 等待发送按钮恢复可用超时，继续尝试提交 "
+                    f"(max_wait={max_wait:.1f}s)"
+                )
+                return
+            time.sleep(min(0.15, max(0.01, deadline - time.time())))
+
+    def _submit_dispatched_signal(self, before_input_len: int, before_url: str) -> str:
+        """返回非空字符串表示已观察到提交生效；空字符串表示尚未确认。"""
+        current_len = self._read_submit_input_len()
+        if current_len == 0 or (0 <= current_len < before_input_len):
+            return f"input_cleared({before_input_len}->{current_len})"
+        try:
+            current_url = str(getattr(self.tab, "url", "") or "")
+            if current_url and before_url and current_url != before_url:
+                return "url_changed"
+        except Exception:
+            pass
+        try:
+            send_selector = str((getattr(self, "_selectors", None) or {}).get("send_btn") or "")
+            if send_selector and self.page_looks_generating(send_selector):
+                return "generating_indicator"
+        except Exception:
+            pass
+        return ""
+
+    def _confirm_submit_or_click_fallback(self, before_input_len: int, before_url: str) -> None:
+        """提交键后短窗确认消息确实发出；输入框仍保留原文时自动补点发送按钮兜底。
+
+        仅在提交前输入框非空（before_input_len > 0）时启用，空输入框绝不乱点，避免误发或误触停止。
+        """
+        if int(before_input_len or 0) <= 0:
+            return
+        confirm_window = float(getattr(self, "SUBMIT_CONFIRM_WINDOW_SECONDS", 2.0) or 0)
+        deadline = time.time() + max(0.0, confirm_window)
+        while True:
+            signal = self._submit_dispatched_signal(before_input_len, before_url)
+            if signal:
+                logger.debug(f"[SEND_CONFIRM] 提交键已生效 ({signal})")
+                return
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.15, remaining))
+
+        logger.warning(
+            f"[SEND_FALLBACK] 提交键后 {confirm_window:.1f}s 内输入框未清空且未进入生成态，"
+            "尝试聚焦输入框并点击发送按钮兜底"
+        )
+        self._focus_input_for_submit()
+        self._wait_for_send_button_ready_before_submit(max_wait=2.0)
+        send_selector = str((getattr(self, "_selectors", None) or {}).get("send_btn") or "")
+        clicked = False
+        if send_selector:
+            try:
+                ele = self.finder.find_with_fallback(send_selector, "send_btn", timeout=0.8)
+                if ele is not None:
+                    self._click_element_with_configured_mode(ele, "send_btn", send_selector)
+                    clicked = True
+            except Exception as exc:
+                logger.warning(f"[SEND_FALLBACK] 补点发送按钮异常: {exc}")
+        if not clicked:
+            logger.warning("[SEND_FALLBACK] 未找到可点击的发送按钮，交由后续监听回退处理")
+            return
+
+        try:
+            self._capture_dom_send_baseline("click")
+        except Exception:
+            pass
+
+        fb_window = float(getattr(self, "SUBMIT_FALLBACK_CONFIRM_WINDOW_SECONDS", 1.5) or 0)
+        fb_deadline = time.time() + max(0.0, fb_window)
+        while True:
+            signal = self._submit_dispatched_signal(before_input_len, before_url)
+            if signal:
+                logger.info(f"[SEND_FALLBACK] 补点发送按钮后已确认提交 ({signal})")
+                return
+            remaining = fb_deadline - time.time()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.15, remaining))
+        logger.warning("[SEND_FALLBACK] 补点发送按钮后仍未确认提交，交由后续网络/DOM 监听处理")
 
     def _execute_keypress_combo(self, key: Any):
         """执行按键动作，支持组合键。"""
