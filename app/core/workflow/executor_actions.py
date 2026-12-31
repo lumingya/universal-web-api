@@ -2573,12 +2573,18 @@ class WorkflowExecutorActionMixin:
 
             if hasattr(self, '_context') and self._context:
                 attachments = self._context.get('attachments')
+                images = self._context.get('images', []) if not attachments else []
                 if attachments:
                     self._image_handler.paste_attachments(attachments)
-                else:
-                    images = self._context.get('images', [])
-                    if images:
-                        self._image_handler.paste_images(images)
+                elif images:
+                    self._image_handler.paste_images(images)
+                # 上传附件/图片后焦点可能停留在菜单或附件芯片上，拉回输入框避免后续 Enter 失效
+                if attachments or images:
+                    try:
+                        active_ele = self._resolve_active_text_input() or ele
+                        self._text_handler.ensure_input_focus(active_ele, log_failure=False)
+                    except Exception as focus_exc:
+                        logger.debug(f"[INPUT] 附件上传后恢复输入框焦点失败（忽略）: {focus_exc}")
 
             self._last_input_element = self._resolve_active_text_input() or ele
             self._note_fill_completion(text, after_new_chat=fill_after_new_chat)
