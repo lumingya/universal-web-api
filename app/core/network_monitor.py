@@ -259,6 +259,11 @@ class NetworkMonitor:
     DEFAULT_IMAGE_FIRST_CONTENT_TIMEOUT = 60.0  # 生图首字（媒体）等待宽限
     DEFAULT_POST_CONTENT_SILENCE_THRESHOLD = 15.0  # 已有输出后的自然停顿宽限
     DEFAULT_INITIAL_TARGET_BODY_WAIT = 4.0  # 首个目标响应空 body 时的补等宽限
+    # 首个有效流包尚未捕获时的自愈兜底：若外层会话看门狗（如 stuck_timeout=180s）早于
+    # hard_timeout/first_response_timeout（默认 300s）触发，一旦漏包就永远走不到回退 DOM。
+    DEFAULT_FIRST_STREAM_INFLIGHT_GRACE = 10.0  # 持续无在途目标流且监听队列无有效包的容忍时长
+    DEFAULT_FIRST_STREAM_MAX_WAIT = 90.0        # 首个有效流包最长等待封顶（含在途流挂死）
+    UNLOCKED_STREAM_POLL_SLICE = 1.0            # 未锁定首包时单次 wait 切片上限，保证周期醒来检查
     MAX_LISTEN_RESTARTS = 3                # 监听状态异常后的最大重建次数
     MAX_PREFETCHED_RESPONSES = 64          # 发送后预取响应缓存上限，避免噪声网络无限堆积
     DEFAULT_LMARENA_STREAM_EXCLUDE_PATTERNS = (
@@ -342,6 +347,26 @@ class NetworkMonitor:
             "response_interval",
             self.DEFAULT_RESPONSE_INTERVAL
         )
+        try:
+            self._first_stream_inflight_grace = max(
+                0.0,
+                float(network_config.get(
+                    "first_stream_inflight_grace",
+                    self.DEFAULT_FIRST_STREAM_INFLIGHT_GRACE,
+                )),
+            )
+        except (TypeError, ValueError):
+            self._first_stream_inflight_grace = self.DEFAULT_FIRST_STREAM_INFLIGHT_GRACE
+        try:
+            self._first_stream_max_wait = max(
+                1.0,
+                float(network_config.get(
+                    "first_stream_max_wait",
+                    self.DEFAULT_FIRST_STREAM_MAX_WAIT,
+                )),
+            )
+        except (TypeError, ValueError):
+            self._first_stream_max_wait = self.DEFAULT_FIRST_STREAM_MAX_WAIT
         self._silence_threshold = network_config.get(
             "silence_threshold",
             self.DEFAULT_SILENCE_THRESHOLD
@@ -906,6 +931,43 @@ class NetworkMonitor:
                 "queued_packets": 0,
             }
         return listener.counters()
+
+    def _safe_queued_packet_count(self) -> int:
+        try:
+            return int(self._read_listen_counters().get("queued_packets", 0) or 0)
+        except Exception:
+            return -1
+
+    def _inspect_inflight_stream_targets(self) -> Optional[int]:
+        """返回已发出、尚未 loadingFinished 的在途目标流请求数；无法探测时返回 None。
+
+        部分 DrissionPage 版本只在 loadingFinished 时才把 packet 放进队列，因此「流正在下载
+        但还没结束」在队列里看不到。通过底层 _request_ids（或回退 running_targets 计数）
+        区分「流仍在正常传输」与「监听器根本没记到请求」。
+        """
+        try:
+            listener = self._listener()
+            if listener is None:
+                return None
+            raw = getattr(listener, "raw", None) or listener
+            request_ids = getattr(raw, "_request_ids", None)
+            if isinstance(request_ids, dict):
+                count = 0
+                for packet in list(request_ids.values()):
+                    raw_req = getattr(packet, "_raw_request", None)
+                    url = ""
+                    if isinstance(raw_req, dict):
+                        url = str((raw_req.get("request") or {}).get("url") or "")
+                    if not url:
+                        url = str(getattr(packet, "url", "") or "")
+                    if url and self._matches_stream_target({"url": url}):
+                        count += 1
+                return count
+            counters = self._read_listen_counters()
+            running_targets = counters.get("running_targets")
+            return int(running_targets) if running_targets is not None else None
+        except Exception:
+            return None
 
     def mark_send_attempt(self):
         """Record the listener baseline immediately before a submit action."""
@@ -2133,7 +2195,23 @@ class NetworkMonitor:
             first_target_timeout = max(0.01, float(self._first_response_timeout))
         except Exception:
             first_target_timeout = hard_timeout
-        first_target_deadline = phase_start + min(first_target_timeout, hard_timeout)
+        try:
+            first_max_wait = max(
+                1.0,
+                float(getattr(self, "_first_stream_max_wait", self.DEFAULT_FIRST_STREAM_MAX_WAIT)),
+            )
+        except Exception:
+            first_max_wait = self.DEFAULT_FIRST_STREAM_MAX_WAIT
+        try:
+            inflight_grace = max(
+                0.0,
+                float(getattr(self, "_first_stream_inflight_grace", self.DEFAULT_FIRST_STREAM_INFLIGHT_GRACE)),
+            )
+        except Exception:
+            inflight_grace = self.DEFAULT_FIRST_STREAM_INFLIGHT_GRACE
+        first_target_deadline = phase_start + min(first_target_timeout, first_max_wait, hard_timeout)
+        no_inflight_since: Optional[float] = phase_start
+        next_first_packet_heartbeat = phase_start + 10.0
         has_received_response = False
         has_seen_stream_target = False
         last_activity_time = time.time()
@@ -2166,7 +2244,7 @@ class NetworkMonitor:
             if not has_seen_stream_target and now >= first_target_deadline:
                 logger.warning(
                     "[NetworkMonitor] 目标流首次响应超时 "
-                    f"({elapsed:.1f}s, limit={first_target_timeout:.1f}s)"
+                    f"({elapsed:.1f}s, limit={first_target_deadline - phase_start:.1f}s)"
                 )
                 raise NetworkMonitorTimeout(f"目标流响应超时（{elapsed:.1f}s）")
 
@@ -2203,6 +2281,8 @@ class NetworkMonitor:
             except (TypeError, ValueError, OverflowError):
                 timeout = self.DEFAULT_RESPONSE_INTERVAL
             timeout = min(max(0.01, timeout), max(0.01, remaining_hard_timeout))
+            if not has_seen_stream_target:
+                timeout = min(timeout, self.UNLOCKED_STREAM_POLL_SLICE)
 
             # 等待响应
             try:
@@ -2251,8 +2331,38 @@ class NetworkMonitor:
                     raise NetworkMonitorTimeout(hard_timeout_message)
 
                 if not has_seen_stream_target:
-                    logger.warning(f"[NetworkMonitor] 目标流响应超时 ({elapsed:.1f}s)，触发回退")
-                    raise NetworkMonitorTimeout(f"目标流响应超时（{elapsed:.1f}s）")
+                    now = time.time()
+                    inflight = self._inspect_inflight_stream_targets()
+                    if inflight is None or inflight > 0:
+                        # 无法探测在途数（保守按有流等）或确有目标流在传输 → 不按无流宽限误杀
+                        no_inflight_since = None
+                    elif inflight == 0 and no_inflight_since is None:
+                        no_inflight_since = now
+
+                    if (
+                        no_inflight_since is not None
+                        and (now - no_inflight_since) >= inflight_grace
+                    ):
+                        queued = self._safe_queued_packet_count()
+                        logger.warning(
+                            "[NetworkMonitor] 持续无在途目标流且监听队列无有效包，判定疑似漏包并回退 DOM "
+                            f"(elapsed={elapsed:.1f}s, no_inflight={now - no_inflight_since:.1f}s, "
+                            f"queued={queued}, non_target_skips={non_target_skips})"
+                        )
+                        raise NetworkMonitorTimeout(
+                            f"目标流响应超时：{now - no_inflight_since:.1f}s 无在途目标流且队列无有效包（疑似漏包），回退 DOM"
+                        )
+
+                    if now >= next_first_packet_heartbeat:
+                        next_first_packet_heartbeat = now + 10.0
+                        queued = self._safe_queued_packet_count()
+                        logger.info(
+                            "[NetworkMonitor] 等待首个有效流包中 "
+                            f"(elapsed={elapsed:.1f}s, inflight={inflight}, queued={queued}, "
+                            f"non_target_skips={non_target_skips}, empty_body_skips={empty_body_skips})"
+                        )
+                    # 仍未超过首包等待上限（first_target_deadline）→ 继续下一轮切片等待
+                    continue
 
                 if active_stream_response is not None:
                     next_body, next_source = self._wait_for_stream_progress(
