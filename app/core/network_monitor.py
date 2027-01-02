@@ -452,6 +452,7 @@ class NetworkMonitor:
         self._cdp_session_listening = False
         self._total_chunks = 0
         self._total_content_chars = 0
+        self._delivered_stream_text = ""
         self._reset_prefetched_responses()
         self._reset_stream_chunk_merge_cache()
         self._debug_capture_counter = 0
@@ -1747,6 +1748,7 @@ class NetworkMonitor:
         if content:
             self._total_chunks += 1
             self._total_content_chars += len(content)
+            self._delivered_stream_text += content
             logger.debug(
                 f"[NetworkMonitor] capture_complete 收尾补发尾部增量（{len(content)} 字符）"
             )
@@ -2156,6 +2158,7 @@ class NetworkMonitor:
         self._reset_parser_state()
         self._total_chunks = 0
         self._total_content_chars = 0
+        self._delivered_stream_text = ""
         self._last_stream_event = {}
         self._last_stream_raw_body = ""
         self._last_stream_raw_body_len = 0
@@ -2470,6 +2473,7 @@ class NetworkMonitor:
                         if content:
                             self._total_chunks += 1
                             self._total_content_chars += len(content)
+                            self._delivered_stream_text += content
                             yield self.formatter.pack_chunk(content, completion_id=completion_id)
 
                         if done:
@@ -3057,6 +3061,7 @@ class NetworkMonitor:
                 last_activity_time = time.time()
                 self._total_chunks += 1
                 self._total_content_chars += len(content)
+                self._delivered_stream_text += content
                 yield self.formatter.pack_chunk(content, completion_id=completion_id)
 
             if done:
@@ -3115,6 +3120,10 @@ class NetworkMonitor:
             return max(0, int(self._total_content_chars or 0))
         except Exception:
             return 0
+
+    def get_delivered_text(self) -> str:
+        """返回网络监听实际已 yield 给客户端的正文原文（供 DOM 回退做前缀对齐）。"""
+        return str(getattr(self, "_delivered_stream_text", "") or "")
 
     def _prefetch_image_url(self, url: str) -> bool:
         normalized = normalize_remote_image_url(url)
