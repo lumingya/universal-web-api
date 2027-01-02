@@ -228,13 +228,38 @@ class StreamContext:
         self.network_sent_offset_confirmed = False
         # v5.5: 不重置 images_detected，保持图片检测状态
 
-    def apply_network_sent_offset(self, sent_length: int, current_text: str = "") -> bool:
+    def apply_network_sent_offset(
+        self,
+        sent_length: int,
+        current_text: str = "",
+        sent_text: str = "",
+    ) -> bool:
         try:
             sent_length = max(0, int(sent_length or 0))
         except Exception:
             sent_length = 0
-        if sent_length <= 0:
+        if sent_length <= 0 and not sent_text:
             return False
+
+        # 若调用方同时给了网络实际交付的正文原文，优先做精确前缀对齐：
+        # 同一回复在「网络 Markdown」与「DOM 快照文本」里的字符偏移可能不同，但
+        # 同一坐标系的文本满足 current_text[baseline:].startswith(sent_text)，
+        # 此时用 len(sent_text) 作为 DOM 坐标系偏移，避免按字符数硬切切进参数中间。
+        # 前缀不匹配时严格走原有长度回退逻辑，不改变既有行为。
+        baseline = int(self.active_turn_baseline_len or 0)
+        if sent_text and current_text and len(current_text) >= baseline:
+            body = current_text[baseline:]
+            if body.startswith(sent_text):
+                self.network_sent_content_length = max(
+                    self.network_sent_content_length, sent_length
+                )
+                self.max_seen_text = current_text
+                self.last_stable_text = current_text
+                self.sent_content_length = len(sent_text)
+                self.network_sent_offset_pending = False
+                self.network_sent_offset_confirmed = True
+                self.content_ever_changed = True
+                return True
 
         self.network_sent_content_length = max(self.network_sent_content_length, sent_length)
         if current_text:
@@ -457,6 +482,31 @@ class StreamMonitor:
         # P0-1：页面内一次性快照（1 次 CDP 往返，无 RemoteObject 泄漏）
         self._page_snapshot_enabled = self._resolve_page_snapshot_enabled()
         self._page_snapshot_failures = 0
+        # 可选：站点/适配器专属的 DOM 正文读取器（与网络流相同的 Markdown 渲染规则），
+        # 用于让 DOM 回退监听与网络流监听处于同一文本坐标系。
+        self._dom_text_reader: Optional[Callable[[str], str]] = None
+
+    def bind_dom_text_reader(self, reader: Optional[Callable[[str], str]]) -> None:
+        """绑定自定义 DOM 正文读取器，入参为结果容器选择器，返回正文文本。"""
+        self._dom_text_reader = reader if callable(reader) else None
+
+    def _apply_dom_text_reader(self, snapshot: Dict[str, Any], selector: str) -> Dict[str, Any]:
+        """在已定位到目标节点的前提下，用绑定读取器覆盖快照正文（保持坐标系统一）。"""
+        reader = getattr(self, "_dom_text_reader", None)
+        if not callable(reader) or not isinstance(snapshot, dict):
+            return snapshot
+        if int(snapshot.get('groups_count') or 0) <= 0 and not snapshot.get('text'):
+            return snapshot
+        try:
+            text = reader(str(selector or ""))
+            text = text if isinstance(text, str) else ""
+        except Exception as exc:
+            logger.debug(f"[StreamMonitor] 自定义 DOM 正文读取失败（本轮置空避免错位）: {exc}")
+            text = ""
+        result = dict(snapshot)
+        result['text'] = text
+        result['text_len'] = len(text)
+        return result
 
     def register_observer(self, observer: StreamObserver) -> Callable[[], None]:
         """注册流式监听观察者。"""
@@ -1010,6 +1060,7 @@ class StreamMonitor:
         fallback_reason: str = "",
         resume_image_urls: Optional[List[str]] = None,
         recovery_mode: str = "",
+        sent_content_text: str = "",
     ) -> Generator[str, None, None]:
         self._last_visual_reply_log_info = None
         logger.debug("流式监听启动")
@@ -1214,7 +1265,9 @@ class StreamMonitor:
                 current_snapshot = self._get_latest_message_snapshot(selector)
                 current_text = current_snapshot.get("text", "") or ""
                 seed_len = max(0, int(sent_content_length or 0))
-                if ctx.apply_network_sent_offset(seed_len, current_text):
+                if ctx.apply_network_sent_offset(
+                    seed_len, current_text, sent_text=str(sent_content_text or "")
+                ):
                     logger.debug(
                         "[DOM_FALLBACK] 已同步网络偏移: "
                         f"baseline_len={ctx.active_turn_baseline_len}, "
@@ -1441,8 +1494,10 @@ class StreamMonitor:
         """取最后一个节点快照（优先页面内一次性快照，失败时回退逐元素路径）"""
         data = self._run_page_snapshot(selector, None)
         if data is not None:
-            return self._snapshot_from_page_data(data, count_requires_target=True)
-        return self._legacy_latest_message_snapshot(selector)
+            snap = self._snapshot_from_page_data(data, count_requires_target=True)
+        else:
+            snap = self._legacy_latest_message_snapshot(selector)
+        return self._apply_dom_text_reader(snap, selector)
 
     def _legacy_latest_message_snapshot(self, selector: str) -> dict:
         """取最后一个节点快照（v5.5：包含图片检测）"""
@@ -1501,12 +1556,14 @@ class StreamMonitor:
         """按锚点锁定读取目标元素（优先页面内一次性快照，失败时回退逐元素路径）"""
         data = self._run_page_snapshot(selector, prefer_anchor)
         if data is not None:
-            return self._snapshot_from_page_data(
+            snap = self._snapshot_from_page_data(
                 data,
                 count_requires_target=False,
                 log_empty_last=True,
             )
-        return self._legacy_snapshot_prefer_anchor(selector, prefer_anchor)
+        else:
+            snap = self._legacy_snapshot_prefer_anchor(selector, prefer_anchor)
+        return self._apply_dom_text_reader(snap, selector)
 
     def _legacy_snapshot_prefer_anchor(self, selector: str, prefer_anchor: Optional[str]) -> dict:
         """按锚点锁定读取目标元素（v5.5：包含图片检测）"""
@@ -1793,17 +1850,24 @@ class StreamMonitor:
         data = self._run_page_snapshot(selector, None)
         if data is not None:
             snap = self._snapshot_from_page_data(data, count_requires_target=True)
+            snap = self._apply_dom_text_reader(snap, selector)
             return str(snap.get('text') or '').strip()
         try:
             eles = self.finder.find_all(selector, timeout=1)
             if not eles:
                 return ""
-            
+
             target, _ = self._select_candidate_element(eles)
             if target is None:
                 return ""
 
             last_text = self.extractor.extract_text(target)
+            last_text = str(last_text or "")
+            if callable(getattr(self, "_dom_text_reader", None)):
+                snap = self._apply_dom_text_reader(
+                    {"groups_count": 1, "text": last_text}, selector
+                )
+                last_text = str(snap.get('text') or "")
             if last_text and last_text.strip():
                 return last_text.strip()
 

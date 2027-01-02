@@ -724,6 +724,10 @@ class WorkflowExecutor(
                 sent_chars = self._network_monitor.get_total_content_chars()
                 if sent_chars > 0:
                     kwargs["sent_content_length"] = sent_chars
+                    get_delivered = getattr(self._network_monitor, "get_delivered_text", None)
+                    delivered_text = get_delivered() if callable(get_delivered) else ""
+                    if isinstance(delivered_text, str) and delivered_text and len(delivered_text) == sent_chars:
+                        kwargs["sent_content_text"] = delivered_text
         except Exception as e:
             logger.debug(f"[Executor] 读取网络已发送长度失败（忽略）: {e}")
 
@@ -737,6 +741,9 @@ class WorkflowExecutor(
                     int(kwargs.get("sent_content_length") or 0),
                     page_capture_sent_chars,
                 )
+                sent_text = kwargs.get("sent_content_text")
+                if isinstance(sent_text, str) and len(sent_text) != int(kwargs["sent_content_length"]):
+                    kwargs.pop("sent_content_text", None)
         except Exception as e:
             logger.debug(f"[Executor] 读取页面抓流已发送长度失败（忽略）: {e}")
 
